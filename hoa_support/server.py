@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import re
+
 import anyio
 from mcp.server.mcpserver import MCPServer
 from starlette.requests import Request
@@ -16,6 +18,7 @@ from starlette.responses import FileResponse, JSONResponse, Response
 
 from .bm25_index import BM25Index
 from .config import Settings
+from .guard import GuardAgent
 from .llm import build_models
 from .metrics import Metrics
 from .pdf_utils import OcrExtractor, PdfOcrDetector
@@ -27,6 +30,28 @@ logger = logging.getLogger("hoa_support")
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_QUESTION_LENGTH = 2000
+
+# shortcut: User-Agent and Sec-Fetch-Site are client-supplied, so a determined script can fake them; this stops
+# off-the-shelf agents and scripts, and the guard agent still screens whatever gets through. Upgrade to bot
+# management (AWS WAF Bot Control, Cloudflare Turnstile) when this faces real traffic.
+AGENT_USER_AGENTS = re.compile(
+    r"curl|wget|python|httpx|aiohttp|requests|node-fetch|undici|axios|go-http|java/|okhttp|postman|insomnia"
+    r"|headless|phantom|selenium|playwright|puppeteer|bot\b|crawler|spider|scrapy"
+    r"|gpt|openai|chatgpt|anthropic|claude|perplexity|langchain|llama|cohere|mcp",
+    re.I,
+)
+
+
+def automated_client_reason(request: Request) -> str | None:
+    user_agent = request.headers.get("user-agent", "")
+    if not user_agent:
+        return "Requests without a browser User-Agent are blocked."
+    if AGENT_USER_AGENTS.search(user_agent):
+        return "Automated agents and scripts are blocked. Please use the chat page in a browser."
+    # Browsers set this header themselves on fetch() and page scripts cannot change it.
+    if request.headers.get("sec-fetch-site") != "same-origin":
+        return "Requests must come from this site's chat page."
+    return None
 
 
 def build_service(settings: Settings, metrics: Metrics | None = None) -> HoaSupportService:
@@ -48,6 +73,7 @@ def build_service(settings: Settings, metrics: Metrics | None = None) -> HoaSupp
         similarity_threshold=settings.similarity_threshold,
         rrf_k=settings.rrf_k,
         metrics=metrics,
+        guard=GuardAgent(chat_model),
     )
 
 
@@ -66,8 +92,17 @@ def create_server(service: HoaSupportService, settings: Settings, metrics: Metri
     async def chat_page(_: Request) -> Response:
         return FileResponse(STATIC_DIR / "index.html")
 
+    @server.custom_route("/security", methods=["GET"], include_in_schema=False)
+    async def security_page(_: Request) -> Response:
+        return FileResponse(STATIC_DIR / "security.html")
+
     @server.custom_route("/api/chat", methods=["POST"])
     async def chat(request: Request) -> Response:
+        agent_reason = automated_client_reason(request)
+        if agent_reason:
+            logger.warning("Blocked automated client (%s): %s", agent_reason, request.headers.get("user-agent", ""))
+            guard = {"layer": "agent-detection", "category": "automated_client", "reason": agent_reason}
+            return JSONResponse({"error": agent_reason, "blocked": True, "guard": guard}, status_code=403)
         try:
             body = await request.json()
         except ValueError:
@@ -77,8 +112,9 @@ def create_server(service: HoaSupportService, settings: Settings, metrics: Metri
             return JSONResponse({"error": "Please enter a question."}, status_code=400)
         if len(question) > MAX_QUESTION_LENGTH:
             return JSONResponse({"error": f"Questions are limited to {MAX_QUESTION_LENGTH} characters."}, status_code=400)
-        answer = await anyio.to_thread.run_sync(service.get_hoa_support_info, question.strip())
-        return JSONResponse({"answer": answer})
+        answer, verdict = await anyio.to_thread.run_sync(service.ask, question.strip())
+        guard = vars(verdict) if verdict else None
+        return JSONResponse({"answer": answer, "blocked": verdict is not None, "guard": guard})
 
     @server.custom_route("/health", methods=["GET"])
     async def health(_: Request) -> Response:

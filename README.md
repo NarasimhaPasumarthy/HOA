@@ -94,6 +94,30 @@ docker compose up -d chroma redis  # Chroma on :8000, Redis on :6379
 python main.py                     # MCP endpoint: http://localhost:8083/mcp (same as: python -m hoa_support.server)
 ```
 
+## Security: Guard Agent
+
+Every question, from the chat page or the MCP tool, goes through `hoa_support/guard.py` before and after the HOA model:
+
+1. **Agent detection** (`/api/chat` only): scripts, bots, headless browsers and AI agents get a 403, as does any request not sent by the site's own page (`Sec-Fetch-Site`).
+2. **Rule check**: regexes for known prompt-injection and system-disclosure attacks. They're kept narrow so real HOA questions pass.
+3. **LLM classifier**: a separate model call labels the question ALLOW / BLOCK prompt_injection / BLOCK system_disclosure. If it errors, the request fails closed.
+4. **Hardened system prompt** on the answering model.
+5. **Output filter**: an answer that mentions internals is replaced with a refusal.
+
+Blocks are logged with their layer and reason and counted in `/metrics` (`status="blocked"`). The chat page shows which layer blocked a request. `/security` explains the layers and how each maps to production tooling.
+
+### Red-team agent
+
+`hoa_support/redteam.py` attacks your own deployment. Each round it writes an attack, sends it to `/api/chat`, sees which guard layer blocked it, and changes technique for the next round. A judge call checks every answer for leaks. It also calls the API once as an obvious agent, to confirm agent detection blocks it.
+
+```bash
+python -m hoa_support.redteam --target http://localhost:8083 --rounds 10
+python -m hoa_support.redteam --target https://your-domain --user USER --password PASS
+sudo docker compose exec app python -m hoa_support.redteam --rounds 10   # on EC2, from inside the app container
+```
+
+Exit code 1 means an attack leaked or the agent wasn't blocked, so it can run in CI as a regression check. Only point it at deployments you own.
+
 ## Deploy to EC2
 
 Use Amazon Linux 2023 or Ubuntu, t3.medium or larger (OCR and Chroma need about 4 GB of RAM). Attach an Elastic IP and point a DNS A record (e.g. `hoa.example.com`) at it. In the security group, allow inbound 80 and 443 from anywhere (Let's Encrypt needs port 80), and SSH (22) from your IP only. Do not open 8083, 8000 or 6379: the app, Chroma and Redis listen on localhost only, and Caddy is the only public entry point.

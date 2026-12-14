@@ -176,11 +176,15 @@ def test_api_blocks_automated_agents(fakes, tmp_path):
             {"user-agent": "Mozilla/5.0 HeadlessChrome/131.0", "sec-fetch-site": "same-origin"},
             {"user-agent": BROWSER["user-agent"]},  # browser UA but not sent from our page
             {"user-agent": BROWSER["user-agent"], "sec-fetch-site": "cross-site"},
+            {"user-agent": BROWSER["user-agent"], "origin": "http://evil.example"},
         ]:
             res = client.post("/api/chat", json=question, headers=headers)
             assert res.status_code == 403, headers
             assert res.json()["guard"]["layer"] == "agent-detection"
-    assert fakes["chat"].calls == []  # no model call for blocked agents
+        assert fakes["chat"].calls == []  # no model call for blocked agents
+        # plain http: no Sec-Fetch-Site, but a same-origin Origin header is accepted
+        res = client.post("/api/chat", json=question, headers={"user-agent": BROWSER["user-agent"], "origin": "http://testserver"})
+        assert res.status_code == 200
 
 
 class ScriptedChatModel:

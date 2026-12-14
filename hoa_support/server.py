@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 import re
+from urllib.parse import urlparse
 
 import anyio
 from mcp.server.mcpserver import MCPServer
@@ -48,8 +49,15 @@ def automated_client_reason(request: Request) -> str | None:
         return "Requests without a browser User-Agent are blocked."
     if AGENT_USER_AGENTS.search(user_agent):
         return "Automated agents and scripts are blocked. Please use the chat page in a browser."
-    # Browsers set this header themselves on fetch() and page scripts cannot change it.
-    if request.headers.get("sec-fetch-site") != "same-origin":
+    # Browsers set these headers themselves on fetch() and page scripts cannot change them.
+    # Sec-Fetch-Site is only sent on HTTPS/localhost, so over plain http fall back to Origin, sent on every POST.
+    fetch_site = request.headers.get("sec-fetch-site")
+    if fetch_site is not None:
+        same_origin = fetch_site == "same-origin"
+    else:
+        origin = request.headers.get("origin", "")
+        same_origin = bool(origin) and urlparse(origin).netloc == request.headers.get("host")
+    if not same_origin:
         return "Requests must come from this site's chat page."
     return None
 

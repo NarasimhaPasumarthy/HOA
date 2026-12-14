@@ -1,7 +1,9 @@
 services:
   app:
     build: .
-    ports: ["8083:8083"]
+    restart: unless-stopped
+    # localhost only: the public goes through caddy (HTTPS + login)
+    ports: ["127.0.0.1:8083:8083"]
     env_file: .env
     environment:
       CHROMA_HOST: chroma
@@ -10,15 +12,34 @@ services:
       HOA_DOCUMENT_FOLDER_PATH: /docs
     volumes:
       - app-data:/app/data
-      - "E:/AI Projects/HOA-Testing:/docs:ro"
+      # Folder of HOA PDFs on the host; set HOA_DOCS_DIR in .env (e.g. E:/AI Projects/HOA-Testing locally)
+      - "${HOA_DOCS_DIR:-./docs}:/docs:ro"
     depends_on: [chroma, redis]
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+      # if unset, caddy fails to start, so nothing is exposed without a login
+      BASIC_AUTH_USER: ${BASIC_AUTH_USER:-}
+      BASIC_AUTH_HASH: ${BASIC_AUTH_HASH:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on: [app]
   chroma:
-    image: chromadb/chroma:latest
-    ports: ["8000:8000"]
+    # keep in step with the chromadb client version in requirements.txt
+    image: chromadb/chroma:1.5.9
+    restart: unless-stopped
+    # localhost only: reachable by `python main.py` in local dev, never from the internet
+    ports: ["127.0.0.1:8000:8000"]
     volumes: ["chroma-data:/data"]
   redis:
     image: redis:7
-    ports: ["6379:6379"]
+    restart: unless-stopped
+    ports: ["127.0.0.1:6379:6379"]
 volumes:
   chroma-data:
   app-data:
+  caddy-data:

@@ -90,9 +90,31 @@ sudo apt install tesseract-ocr poppler-utils
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"            # or: pip install -r requirements.txt
 cp .env.example .env               # add OPENAI_API_KEY, set HOA_DOCUMENT_FOLDER_PATH
-docker compose up -d               # Chroma on :8000, Redis on :6379
+docker compose up -d chroma redis  # Chroma on :8000, Redis on :6379
 python main.py                     # MCP endpoint: http://localhost:8083/mcp (same as: python -m hoa_support.server)
 ```
+
+## Deploy to EC2
+
+Use Amazon Linux 2023 or Ubuntu, t3.medium or larger (OCR and Chroma need about 4 GB of RAM). Attach an Elastic IP and point a DNS A record (e.g. `hoa.example.com`) at it. In the security group, allow inbound 80 and 443 from anywhere (Let's Encrypt needs port 80), and SSH (22) from your IP only. Do not open 8083, 8000 or 6379: the app, Chroma and Redis listen on localhost only, and Caddy is the only public entry point.
+
+```bash
+# on the instance (Amazon Linux 2023; on Ubuntu: sudo apt install -y docker.io docker-compose-v2 git)
+sudo dnf install -y docker git && sudo systemctl enable --now docker
+sudo mkdir -p /usr/local/lib/docker/cli-plugins
+sudo curl -SL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 \
+  -o /usr/local/lib/docker/cli-plugins/docker-compose && sudo chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+git clone <your-repo-url> hoa && cd hoa
+mkdir docs                          # copy your HOA PDFs here (e.g. scp *.pdf ec2-user@<ip>:hoa/docs/)
+cp .env.example .env                # set OPENAI_API_KEY, HOA_DOCUMENT_LOADING_ENABLED=true,
+                                    # DOMAIN, BASIC_AUTH_USER and BASIC_AUTH_HASH (see .env.example)
+sudo docker run --rm caddy:2.10-alpine caddy hash-password --plaintext 'your-password'   # paste into BASIC_AUTH_HASH='...'
+sudo docker compose up -d --build
+sudo docker compose logs -f app caddy   # wait for "Starting MCP server" and "certificate obtained"
+```
+
+Open `https://<your-domain>/` and sign in with `BASIC_AUTH_USER` and your password. MCP clients use `https://<your-domain>/mcp` with an `Authorization: Basic <base64 of user:password>` header. The containers restart on reboot. To update: `git pull && sudo docker compose up -d --build`.
 
 To ingest documents at startup, set `HOA_DOCUMENT_LOADING_ENABLED=true` and `HOA_DOCUMENT_FOLDER_PATH=/path/to/pdfs`. You can also add files at runtime with the `hoa-document-add` tool.
 

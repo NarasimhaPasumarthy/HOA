@@ -1,0 +1,7 @@
+# HTTPS + login in front of the app. With a real DOMAIN, Caddy gets a Let's Encrypt certificate automatically.
+{$DOMAIN:localhost} {
+	basic_auth {
+		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+	}
+	reverse_proxy app:8083
+}

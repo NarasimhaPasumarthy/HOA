@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol
 
@@ -13,6 +14,7 @@ from .guard import REFUSAL, GuardAgent, GuardVerdict
 from .llm import ChatModel
 from .pdf_utils import OcrExtractor, PdfOcrDetector, read_pdf_pages
 from .splitter import SemanticDocumentSplitter
+from .web_agent import WebSearchAgent
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,7 @@ Context:
 """
 
 ERROR_MESSAGE = "I could not process that HOA question right now. Please try again later."
+WEB_UNAVAILABLE = "I can only answer questions about your HOA right now; web search is not set up."
 
 
 class VectorStore(Protocol):
@@ -94,8 +97,10 @@ class HoaSupportService:
         rrf_k: int = 60,
         metrics=None,
         guard: GuardAgent | None = None,
+        web_agent: WebSearchAgent | None = None,
     ) -> None:
         self.guard = guard
+        self.web_agent = web_agent
         self.splitter = splitter
         self.vector_store = vector_store
         self.keyword_index = keyword_index
@@ -123,26 +128,63 @@ class HoaSupportService:
     def get_hoa_support_info(self, query: str) -> str:
         return self.ask(query)[0]
 
+    def answer_from_documents(self, query: str) -> str:
+        """HOA Documents Agent: answers from the HOA PDFs only."""
+        context = "\n\n".join(d.text for d in self.retrieve(query))
+        answer, _usage = self.chat_model.chat(SYSTEM_PROMPT_TEMPLATE.format(context=context), query)
+        return answer
+
+    def _run_part(self, part: tuple[str, str]) -> str:
+        route, question = part
+        logger.info("Supervisor sent to the %s agent: %s", route, question)
+        try:
+            if route == "web":
+                return self.web_agent.answer(question) if self.web_agent else WEB_UNAVAILABLE
+            return self.answer_from_documents(question)
+        except Exception:  # noqa: BLE001 - one failing sub-agent must not lose the other's answer
+            logger.exception("The %s agent failed for: %s", route, question)
+            return ERROR_MESSAGE
+
     def ask(self, query: str) -> tuple[str, GuardVerdict | None]:
-        """Answer a question; the verdict is set when the guard agent blocked it (chat UI and MCP alike)."""
+        answer, verdict, _clarify = self.respond(query)
+        return answer, verdict
+
+    def respond(self, query: str) -> tuple[str, GuardVerdict | None, bool]:
+        """Supervisor: guard + splitting into HOA/web/clarify parts in one classifier call, a follow-up question if
+        the message is vague, else the sub-agents in parallel, then the output check on the combined answer.
+
+        Returns (answer, verdict if the guard blocked it, whether the answer is a clarifying question).
+        """
         started = time.perf_counter()
+        operation = "search"
+        clarify = False
         try:
             logger.info("HOA search request: %s", query)
-            verdict = self.guard.check_input(query) if self.guard else None
+            verdict, parts = self.guard.check_input(query) if self.guard else (None, [("hoa", query)])
             if verdict is None:
-                fused = self.retrieve(query)
-                context = "\n\n".join(d.text for d in fused)
-                answer, _usage = self.chat_model.chat(SYSTEM_PROMPT_TEMPLATE.format(context=context), query)
+                followups = [text for route, text in parts if route == "clarify"]
+                routes = {route for route, _ in parts}
+                if followups:
+                    clarify, operation = True, "clarify"
+                    answer = "\n".join(followups)
+                    logger.info("Supervisor asked for clarification: %s", answer)
+                elif len(parts) == 1:
+                    operation = "web-search" if routes == {"web"} else "search"
+                    answer = self._run_part(parts[0])
+                else:
+                    operation = "multi-search" if len(routes) > 1 else "web-search" if routes == {"web"} else "search"
+                    with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+                        answer = "\n\n".join(pool.map(self._run_part, parts))
                 verdict = self.guard.check_output(answer) if self.guard else None
             if verdict is not None:
-                self._observe("search", "blocked", started)
-                return REFUSAL, verdict
-            self._observe("search", "success", started)
-            return answer, None
+                self._observe(operation, "blocked", started)
+                return REFUSAL, verdict, False
+            self._observe(operation, "success", started)
+            return answer, None, clarify
         except Exception:  # noqa: BLE001 - return a friendly message to the agent
             logger.exception("Error processing HOA search request for query: %s", query)
-            self._observe("search", "error", started)
-            return ERROR_MESSAGE, None
+            self._observe(operation, "error", started)
+            return ERROR_MESSAGE, None, False
 
     # ------------------------------------------------------------------ ingestion
 

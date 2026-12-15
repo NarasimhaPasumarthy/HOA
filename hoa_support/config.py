@@ -53,6 +53,7 @@ class Settings:
     ollama_embedding_model: str = "mxbai-embed-large"
     ollama_pull_models: bool = True  # spring.ai.ollama.init.pull-model-strategy: always
     log_prompts: bool = False  # spring.ai.chat.client.observations.log-prompt
+    tavily_api_key: str = ""  # web search sub-agent; unset = HOA-only
 
     # Chroma (spring.ai.vectorstore.chroma.*)
     chroma_host: str = "localhost"
@@ -110,6 +111,7 @@ class Settings:
             ollama_embedding_model=_env("OLLAMA_EMBEDDING_MODEL", cls.ollama_embedding_model),
             ollama_pull_models=_env_bool("OLLAMA_PULL_MODELS", cls.ollama_pull_models),
             log_prompts=_env_bool("LOG_PROMPTS", cls.log_prompts),
+            tavily_api_key=_env("TAVILY_API_KEY"),
             chroma_host=_env("CHROMA_HOST", cls.chroma_host),
             chroma_port=_env_int("CHROMA_PORT", cls.chroma_port),
             chroma_collection=_env("CHROMA_COLLECTION", cls.chroma_collection),

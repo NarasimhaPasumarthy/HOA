@@ -26,6 +26,7 @@ from .pdf_utils import OcrExtractor, PdfOcrDetector
 from .service import HoaSupportService, RedisChecksumStore
 from .splitter import SemanticDocumentSplitter
 from .vector_store import ChromaVectorStore
+from .web_agent import WebSearchAgent
 
 logger = logging.getLogger("hoa_support")
 
@@ -82,6 +83,7 @@ def build_service(settings: Settings, metrics: Metrics | None = None) -> HoaSupp
         rrf_k=settings.rrf_k,
         metrics=metrics,
         guard=GuardAgent(chat_model),
+        web_agent=WebSearchAgent(settings.tavily_api_key, chat_model) if settings.tavily_api_key else None,
     )
 
 
@@ -120,9 +122,9 @@ def create_server(service: HoaSupportService, settings: Settings, metrics: Metri
             return JSONResponse({"error": "Please enter a question."}, status_code=400)
         if len(question) > MAX_QUESTION_LENGTH:
             return JSONResponse({"error": f"Questions are limited to {MAX_QUESTION_LENGTH} characters."}, status_code=400)
-        answer, verdict = await anyio.to_thread.run_sync(service.ask, question.strip())
+        answer, verdict, clarify = await anyio.to_thread.run_sync(service.respond, question.strip())
         guard = vars(verdict) if verdict else None
-        return JSONResponse({"answer": answer, "blocked": verdict is not None, "guard": guard})
+        return JSONResponse({"answer": answer, "blocked": verdict is not None, "guard": guard, "clarify": clarify})
 
     @server.custom_route("/health", methods=["GET"])
     async def health(_: Request) -> Response:

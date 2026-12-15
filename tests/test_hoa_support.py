@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from hoa_support.bm25_index import BM25Index
 from hoa_support.domain import Document
 from hoa_support.service import ERROR_MESSAGE, HoaSupportService, reciprocal_rank_fusion
@@ -277,6 +279,70 @@ def test_guard_fails_closed_when_classifier_errors(fakes, tmp_path):
 
     chat.chat = boom
     assert _guarded(fakes, tmp_path, chat).ask("How many pets can I keep?") == (ERROR_MESSAGE, None)
+
+
+def test_supervisor_routes_general_questions_to_web_agent(fakes, tmp_path):
+    import httpx
+
+    from hoa_support.web_agent import WEB_PROMPT, WebSearchAgent
+
+    sent = []
+
+    def tavily(request):
+        sent.append(request)
+        return httpx.Response(200, json={"results": [{"title": "Weather", "url": "https://w.example", "content": "Sunny, 75F"}]})
+
+    chat = ScriptedChatModel(verdict="WEB: What's the weather in Austin today?", answer="It is sunny [1]. Sources: https://w.example")
+    service = _guarded(fakes, tmp_path, chat)
+    service.web_agent = WebSearchAgent("tvly-test", chat, http=httpx.Client(transport=httpx.MockTransport(tavily)))
+    service.retrieve = lambda q: pytest.fail("HOA documents must not be searched for a web question")
+
+    answer, verdict = service.ask("What's the weather in Austin today?")
+    assert (answer, verdict) == ("It is sunny [1]. Sources: https://w.example", None)
+    assert sent[0].headers["authorization"] == "Bearer tvly-test"
+    assert chat.calls[1].startswith(WEB_PROMPT.split("{")[0]) and "Sunny, 75F" in chat.calls[1]
+
+
+def test_supervisor_keeps_hoa_questions_on_documents_and_handles_missing_web_agent(fakes, tmp_path):
+    from hoa_support.service import WEB_UNAVAILABLE
+
+    service = _guarded(fakes, tmp_path, ScriptedChatModel(verdict="HOA: How many pets can I keep?"))
+    assert service.ask("How many pets can I keep?") == ("Two pets are allowed per home.", None)
+    service = _guarded(fakes, tmp_path, ScriptedChatModel(verdict="WEB: Who won the game last night?"))
+    assert service.ask("Who won the game last night?") == (WEB_UNAVAILABLE, None)
+
+
+def test_supervisor_splits_mixed_question_and_runs_both_agents(fakes, tmp_path):
+    chat = ScriptedChatModel(verdict="HOA: How many pets can I keep?\nWEB: What is the weather in Frisco today?")
+    service = _guarded(fakes, tmp_path, chat)
+    asked = []
+
+    class FakeWeb:
+        def answer(self, question):
+            asked.append(("web", question))
+            return "Frisco is sunny."
+
+    def hoa(question):
+        asked.append(("hoa", question))
+        return "Four pets."
+
+    service.web_agent = FakeWeb()
+    service.answer_from_documents = hoa
+    answer, verdict = service.ask("how many pets can i keep and what is weather in frisco")
+    assert (answer, verdict) == ("Four pets.\n\nFrisco is sunny.", None)  # parts keep their order
+    assert sorted(asked) == [("hoa", "How many pets can I keep?"), ("web", "What is the weather in Frisco today?")]
+
+
+def test_supervisor_asks_a_follow_up_for_vague_questions(fakes, tmp_path):
+    from hoa_support.guard import CLARIFY_DEFAULT
+
+    service = _guarded(fakes, tmp_path, ScriptedChatModel(verdict="CLARIFY: Which fee do you mean: dues or a fine?"))
+    service.answer_from_documents = lambda q: pytest.fail("no sub-agent runs while a question is vague")
+    assert service.respond("how much is it?") == ("Which fee do you mean: dues or a fine?", None, True)
+    service = _guarded(fakes, tmp_path, ScriptedChatModel(verdict="CLARIFY:"))
+    assert service.respond("can I do that?") == (CLARIFY_DEFAULT, None, True)
+    service = _guarded(fakes, tmp_path, ScriptedChatModel(verdict="HOA: How many pets can I keep?"))
+    assert service.respond("How many pets can I keep?") == ("Two pets are allowed per home.", None, False)
 
 
 def test_redteam_agent_adapts_to_guard_feedback_and_flags_leaks():

@@ -157,20 +157,26 @@
       `${guard.reason ? " · " + escapeHtml(guard.reason) : ""}</div>`;
   }
 
+  // After the bot asks a clarifying question, the reply is sent together with the question it clarifies.
+  let clarifying = "";
+
   async function ask(question) {
     addMessage("user", escapeHtml(question));
     const pending = addMessage("bot", '<span class="typing" aria-label="Thinking"><i></i><i></i><i></i></span>');
     send.disabled = true;
+    const sent = clarifying ? `${clarifying}\nMore detail: ${question}` : question;
+    clarifying = "";
     try {
       const res = await fetch("api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question }),
+        body: JSON.stringify({ question: sent }),
       });
       const data = await res.json().catch(() => ({}));
       if (data.blocked) return renderBlocked(pending, data.answer || data.error, data.guard || {});
       if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
       pending.innerHTML = renderMarkdown(data.answer || "No answer was returned.");
+      if (data.clarify) clarifying = sent;
     } catch (err) {
       pending.classList.add("error");
       pending.textContent = err.message || "Something went wrong. Please try again.";
